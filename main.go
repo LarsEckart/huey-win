@@ -23,10 +23,33 @@ import (
 )
 
 func main() {
+	instance, primary, instanceErr := acquireSingleInstance()
+	if instanceErr == nil {
+		defer instance.Close()
+		if !primary {
+			if instanceErr = instance.Activate(); instanceErr == nil {
+				return
+			}
+		}
+	}
+
 	a := app.New()
 	a.SetIcon(appIcon)
 	w := a.NewWindow("Huey")
 	w.Resize(fyne.NewSize(300, 400))
+
+	if instanceErr != nil {
+		w.SetContent(widget.NewLabel(fmt.Sprintf("Failed to activate Huey: %v", instanceErr)))
+		w.ShowAndRun()
+		return
+	}
+	instance.Listen(func() {
+		fyne.Do(func() {
+			w.Show()
+			restoreWindow()
+			w.RequestFocus()
+		})
+	})
 
 	cfg, err := config.Load()
 	if err != nil {

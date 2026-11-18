@@ -22,6 +22,8 @@ Download `huey-win.exe` from the [Releases](https://github.com/LarsEckart/huey-w
 4. Press the physical button on your bridge, then click **Pair**
 5. Your rooms and zones appear — tap any row to toggle lights
 
+On Windows, launching Huey Win again brings the existing window to the front (restoring it if minimized), rather than opening another instance.
+
 Configuration is stored in `~/.config/huey/config.json`.
 
 ## Building from source
