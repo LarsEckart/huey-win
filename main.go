@@ -4,9 +4,12 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -122,7 +125,7 @@ func showSetup(w fyne.Window, a fyne.App, cfg *config.Config) {
 				return
 			}
 			authedClient := hue.NewClient(ip, username)
-			showTabs(w, authedClient)
+			fyne.Do(func() { showTabs(w, authedClient) })
 		}()
 	})
 
@@ -148,7 +151,7 @@ func useSavedPairing(w fyne.Window, cfg *config.Config, ip string) error {
 	}
 
 	client := hue.NewClient(cfg.BridgeIP, cfg.Username)
-	showTabs(w, client)
+	fyne.Do(func() { showTabs(w, client) })
 	return nil
 }
 
@@ -265,49 +268,84 @@ func normalizeDiscoveredBridges(bridges []discoveredBridge) []discoveredBridge {
 }
 
 func showTabs(w fyne.Window, client *hue.Client) {
-	groupsContent := container.NewVBox()
-	groupsStatus := widget.NewLabel("Loading...")
-	groupsContent.Add(groupsStatus)
-
-	lightsContent := container.NewVBox()
-	lightsStatus := widget.NewLabel("Loading...")
-	lightsContent.Add(lightsStatus)
-
-	tabs := container.NewAppTabs(
-		container.NewTabItem("Rooms", container.NewVScroll(groupsContent)),
-		container.NewTabItem("Lights", container.NewVScroll(lightsContent)),
-	)
-
-	w.SetContent(tabs)
-
-	go loadGroups(w, client, groupsContent, groupsStatus)
-	go loadLights(w, client, lightsContent, lightsStatus)
+	rooms := newBridgeTab("rooms and zones", client.GetGroups, func(content *fyne.Container, groups []hue.Group) {
+		showRooms(w, client, content, groups)
+	})
+	lights := newBridgeTab("lights", client.GetLights, func(content *fyne.Container, lights []hue.Light) {
+		showLights(w, client, content, lights)
+	})
+	w.SetContent(container.NewAppTabs(
+		container.NewTabItem("Rooms", rooms),
+		container.NewTabItem("Lights", lights),
+	))
 }
 
-func showGroups(w fyne.Window, client *hue.Client) {
+func newBridgeTab[T any](resource string, fetch func() (T, error), show func(*fyne.Container, T)) *container.Scroll {
 	content := container.NewVBox()
-	statusLabel := widget.NewLabel("Loading...")
-	content.Add(statusLabel)
-	w.SetContent(container.NewVScroll(content))
+	scroll := container.NewVScroll(content)
+	var load func()
+	load = func() {
+		progress := widget.NewProgressBarInfinite()
+		content.RemoveAll()
+		content.Add(widget.NewLabel("Loading " + resource + "…"))
+		content.Add(progress)
+		scroll.ScrollToTop()
+		scroll.Refresh()
 
-	go loadGroups(w, client, content, statusLabel)
-}
+		go func() {
+			items, err := fetch()
+			fyne.Do(func() {
+				defer scroll.Refresh()
+				progress.Stop()
+				content.RemoveAll()
+				if err != nil {
+					message := widget.NewLabel("Couldn't load " + resource + " from your Hue Bridge.\n\n" +
+						"Check that the bridge has power, your PC is on the same local network, " +
+						"and the saved bridge IP is correct. Then try again.")
+					message.Wrapping = fyne.TextWrapWord
+					content.Add(message)
+					content.Add(widget.NewButton("Retry", load))
+					details := fmt.Sprintf("Loading %s: %s", resource, bridgeDebugDetails(err))
+					content.Add(widget.NewButton("Copy debug details", func() {
+						fyne.CurrentApp().Clipboard().SetContent(details)
+					}))
+					return
+				}
 
-func loadGroups(w fyne.Window, client *hue.Client, content *fyne.Container, statusLabel *widget.Label) {
-	groups, err := client.GetGroups()
-	if err != nil {
-		statusLabel.SetText(fmt.Sprintf("Error: %v", err))
-		return
+				show(content, items)
+				content.Add(layout.NewSpacer())
+				content.Add(widget.NewButton("Refresh", load))
+			})
+		}()
 	}
 
+	load()
+	return scroll
+}
+
+func bridgeDebugDetails(err error) string {
+	details := err.Error()
+	var requestErr *url.Error
+	if !errors.As(err, &requestErr) || requestErr.URL == "" {
+		return details
+	}
+
+	// The Hue API puts the pairing credential in the URL path. Keep only the origin.
+	origin := "[bridge URL omitted]"
+	if u, err := url.Parse(requestErr.URL); err == nil && u.Host != "" {
+		origin = u.Scheme + "://" + u.Host
+	}
+	details = strings.ReplaceAll(details, strconv.Quote(requestErr.URL), strconv.Quote(origin))
+	return strings.ReplaceAll(details, requestErr.URL, origin)
+}
+
+func showRooms(w fyne.Window, client *hue.Client, content *fyne.Container, groups []hue.Group) {
 	var filtered []hue.Group
 	for _, g := range groups {
 		if g.Type == "Room" || g.Type == "Zone" {
 			filtered = append(filtered, g)
 		}
 	}
-
-	content.RemoveAll()
 
 	if len(filtered) == 0 {
 		content.Add(widget.NewLabel("No rooms or zones found."))
@@ -334,26 +372,9 @@ func loadGroups(w fyne.Window, client *hue.Client, content *fyne.Container, stat
 		})
 		content.Add(tappableRow)
 	}
-
-	refreshBtn := widget.NewButton("Refresh", func() {
-		statusLabel := widget.NewLabel("Refreshing...")
-		content.RemoveAll()
-		content.Add(statusLabel)
-		go loadGroups(w, client, content, statusLabel)
-	})
-	content.Add(layout.NewSpacer())
-	content.Add(refreshBtn)
 }
 
-func loadLights(w fyne.Window, client *hue.Client, content *fyne.Container, statusLabel *widget.Label) {
-	lights, err := client.GetLights()
-	if err != nil {
-		statusLabel.SetText(fmt.Sprintf("Error: %v", err))
-		return
-	}
-
-	content.RemoveAll()
-
+func showLights(w fyne.Window, client *hue.Client, content *fyne.Container, lights []hue.Light) {
 	if len(lights) == 0 {
 		content.Add(widget.NewLabel("No lights found."))
 		return
@@ -392,15 +413,6 @@ func loadLights(w fyne.Window, client *hue.Client, content *fyne.Container, stat
 		})
 		content.Add(container.NewVBox(tappableRow, slider))
 	}
-
-	refreshBtn := widget.NewButton("Refresh", func() {
-		statusLabel := widget.NewLabel("Refreshing...")
-		content.RemoveAll()
-		content.Add(statusLabel)
-		go loadLights(w, client, content, statusLabel)
-	})
-	content.Add(layout.NewSpacer())
-	content.Add(refreshBtn)
 }
 
 // tappableRow wraps any content and makes the entire area tappable.
